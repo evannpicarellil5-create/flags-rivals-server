@@ -1,0 +1,15 @@
+{
+  "name": "flags-rivals-server",
+  "version": "1.0.0",
+  "description": "Serveur multijoueur de Flags Rivals (salons WebSocket, compatible itch.io)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
