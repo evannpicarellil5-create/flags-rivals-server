@@ -51,19 +51,23 @@ function corsHeaders(origin){
 }
 
 // ---- Salons ----
-const rooms = new Map();   // nom → Map(peerId → membre {conn, presence})
+const rooms = new Map();   // nom → Map(peerId → membre {conn, uid, presence}) ; conn = null pendant une coupure
 const conns = new Set();
+// Reconnexion : un joueur coupé garde sa place GRACE_MS ; s'il revient avec le même identifiant, personne ne remarque rien
+const GRACE_MS = 15000;
+const ghosts = new Map();  // peerId → {uid, rooms:Set, timer}
 
 function roomOf(name){ let r = rooms.get(name); if(!r){ r = new Map(); rooms.set(name, r); } return r; }
-function send(conn, msg){ if(conn.ws.readyState === 1) conn.ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg)); }
-function peerList(r){ return [...r.entries()].map(([peer, m]) => ({peer, by: m.conn.uid, presence: m.presence})); }
-function broadcast(r, msg, except){ const s = JSON.stringify(msg); for(const [peer, m] of r) if(peer !== except) send(m.conn, s); }
+function send(conn, msg){ if(conn && conn.ws.readyState === 1) conn.ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg)); }
+function peerList(r){ return [...r.entries()].map(([peer, m]) => ({peer, by: m.uid, presence: m.presence})); }
+function broadcast(r, msg, except){ const s = JSON.stringify(msg); for(const [peer, m] of r) if(peer !== except && m.conn) send(m.conn, s); }
 
-function leaveRoom(conn, name){
-  const r = rooms.get(name); if(!r || !r.has(conn.peer)) return;
-  r.delete(conn.peer); conn.rooms.delete(name);
-  if(r.size === 0) rooms.delete(name); else broadcast(r, {t: 'gone', room: name, peer: conn.peer});
+function removeFromRoom(peer, name){
+  const r = rooms.get(name); if(!r || !r.has(peer)) return;
+  r.delete(peer);
+  if(r.size === 0) rooms.delete(name); else broadcast(r, {t: 'gone', room: name, peer});
 }
+function leaveRoom(conn, name){ conn.rooms.delete(name); removeFromRoom(conn.peer, name); }
 
 function onMessage(conn, raw){
   // limite de débit simple
@@ -74,9 +78,20 @@ function onMessage(conn, raw){
   if(!m || typeof m.t !== 'string') return;
 
   if(m.t === 'hello'){
+    if(conn.helloDone) return;
+    conn.helloDone = true;
     if(typeof m.uid === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(m.uid)) conn.uid = m.uid;
-    return;
+    // reprise après une coupure : même identifiant de connexion, mêmes salons, même présence
+    const g = typeof m.resume === 'string' ? ghosts.get(m.resume) : null;
+    if(g && g.uid === conn.uid){
+      clearTimeout(g.timer); ghosts.delete(m.resume);
+      conn.peer = m.resume; conn.rooms = g.rooms;
+      for(const name of g.rooms){ const r = rooms.get(name); const mem = r && r.get(conn.peer); if(mem) mem.conn = conn; else conn.rooms.delete(name); }
+      return send(conn, {t: 'welcome', peer: conn.peer, resumed: true});
+    }
+    return send(conn, {t: 'welcome', peer: conn.peer, resumed: false});
   }
+  if(!conn.helloDone) return;
   const name = typeof m.room === 'string' ? m.room : null;
   if(name === null || name.length > 64 || !/^[A-Za-z0-9_\-]*$/.test(name)) return send(conn, {t: 'err', code: 'bad_room', msg: 'Nom de salon invalide.'});
 
@@ -85,8 +100,8 @@ function onMessage(conn, raw){
     if(!r.has(conn.peer)){
       if(conn.rooms.size >= MAX_ROOMS_PER_PEER) return send(conn, {t: 'err', code: 'too_many_rooms', msg: 'Trop de salons ouverts.'});
       if(r.size >= (name === '' ? LOBBY_MAX : MAX_ROOM_MEMBERS)) return send(conn, {t: 'err', code: 'room_full', msg: 'Salon plein.'});
-      r.set(conn.peer, {conn, presence: {}}); conn.rooms.add(name);
-    }
+      r.set(conn.peer, {conn, uid: conn.uid, presence: {}}); conn.rooms.add(name);
+    } else r.get(conn.peer).conn = conn;
     send(conn, {t: 'joined', room: name, rid: m.rid});
     broadcast(r, {t: 'peers', room: name, peers: peerList(r)});
     return;
@@ -121,12 +136,20 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
 });
 wss.on('connection', ws => {
-  const conn = {ws, peer: crypto.randomBytes(9).toString('base64url'), uid: 'anon-' + crypto.randomBytes(6).toString('hex'), rooms: new Set(), alive: true, winT: 0, winN: 0};
+  const conn = {ws, peer: crypto.randomBytes(9).toString('base64url'), uid: 'anon-' + crypto.randomBytes(6).toString('hex'), rooms: new Set(), alive: true, winT: 0, winN: 0, helloDone: false};
   conns.add(conn);
-  send(conn, {t: 'welcome', peer: conn.peer});
+  // le client envoie {t:'hello'} dès l'ouverture ; sans réponse en 3 s (ancien client), on l'accueille quand même
+  setTimeout(() => { if(!conn.helloDone){ conn.helloDone = true; send(conn, {t: 'welcome', peer: conn.peer, resumed: false}); } }, 3000);
   ws.on('message', data => onMessage(conn, data.toString()));
   ws.on('pong', () => { conn.alive = true; });
-  ws.on('close', () => { for(const name of [...conn.rooms]) leaveRoom(conn, name); conns.delete(conn); });
+  ws.on('close', () => {
+    conns.delete(conn);
+    if(!conn.rooms.size) return;
+    // coupure : le joueur garde sa place GRACE_MS (les autres ne voient rien), puis il est retiré des salons
+    for(const name of conn.rooms){ const r = rooms.get(name); const mem = r && r.get(conn.peer); if(mem && mem.conn === conn) mem.conn = null; }
+    const peer = conn.peer, roomsLeft = conn.rooms;
+    ghosts.set(peer, {uid: conn.uid, rooms: roomsLeft, timer: setTimeout(() => { ghosts.delete(peer); for(const name of roomsLeft) removeFromRoom(peer, name); }, GRACE_MS)});
+  });
   ws.on('error', () => {});
 });
 // coupe les connexions mortes (onglet fermé brutalement, réseau perdu)
