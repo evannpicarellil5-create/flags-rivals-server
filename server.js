@@ -20,7 +20,8 @@
 //                      {t:'prof', d}                   profil public (pseudo, rang, stats, code ami…)
 //                      {t:'find', code, rid}           cherche un joueur par code ami
 //                      {t:'profs', uids:[…], rid}      profils publics + en ligne ou non
-//                      {t:'top', rid}                  classement (25 meilleurs + sa propre place)
+//                      {t:'top', rid}                  classement (50 meilleurs + sa propre place)
+//                      {t:'seed', rows}                classement gardé par le joueur (rétablit les joueurs absents)
 //                      {t:'fr', to, kind}              demande d'ami 'req', acceptée 'ok', refusée 'no', retrait 'del'
 //                      {t:'mail'}                      « donne-moi mon courrier » (demandes reçues hors ligne)
 //   serveur → client : {t:'res', rid, …}               réponse à find / profs / top
@@ -167,7 +168,22 @@ function onPlayerMessage(conn, m){
     case 'top': {
       const all = [...PROFILES].filter(([, p]) => p && p.d && p.d.stats && (p.d.stats.g | 0) > 0).sort((a, b) => (b[1].d.pts | 0) - (a[1].d.pts | 0));
       const i = all.findIndex(([u]) => u === conn.uid);
-      send(conn, {t: 'res', rid: m.rid, rows: all.slice(0, 25).map(([u]) => ({uid: u, d: pubOf(u)})), myPos: i >= 0 ? i + 1 : null});
+      send(conn, {t: 'res', rid: m.rid, rows: all.slice(0, 50).map(([u]) => ({uid: u, d: pubOf(u)})), myPos: i >= 0 ? i + 1 : null});
+      return true;
+    }
+    case 'seed': {
+      // classement gardé par un joueur : après un redémarrage (fichier effacé sur l'offre gratuite), le serveur
+      // retrouve ainsi les joueurs absents. On n'ajoute que des joueurs inconnus ; leur vrai profil remplace
+      // celui-ci dès qu'ils se reconnectent. Une seule fois par connexion.
+      if(!conn.verified || conn.seeded || !Array.isArray(m.rows)) return true;
+      conn.seeded = true;
+      for(const r of m.rows.slice(0, 50)){
+        if(!r || typeof r.uid !== 'string' || !UID_RE.test(r.uid) || PROFILES.has(r.uid)) continue;
+        const d = cleanProfile(r.d); if(!d || !d.stats || (d.stats.g | 0) <= 0) continue;
+        if(d.code && CODES.has(d.code)) d.code = null;
+        if(d.code) CODES.set(d.code, r.uid);
+        PROFILES.set(r.uid, {d, seen: Math.min(Date.now(), +d.seen || 0), seed: true}); dirty = true;
+      }
       return true;
     }
     case 'fr': {
